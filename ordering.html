@@ -300,16 +300,23 @@ const db = firebase.database();
 let menuItems = [];
 let invItems = [];       // raw inventory items, for add-on stock deduction
 let cart = {};           // { menuItemId: qty }
-let cartMods = {};       // { menuItemId: substitutionString }
-let cartAddons = {};     // { menuItemId: [{itemId, name, price, servingsUsed}] }
-let cartCombo = {};      // { menuItemId: true } — customer wants the combo version
+// cartMods / cartAddons / cartCombo / cartComboFlavors are all per-UNIT
+// arrays, one entry per unit of that menu item in the cart, in the order
+// each unit was configured — mirroring how cartFlavors already works for
+// standalone flavored items. This lets, say, two of the same combo each
+// carry their own substitution, add-ons, and combo-flavor picks instead of
+// forcing every unit of that item to share one configuration.
+let cartMods = {};       // { menuItemId: [substitutionString|null, ...] }
+let cartAddons = {};     // { menuItemId: [ [{itemId, name, price, servingsUsed}, ...], ... ] }
+let cartCombo = {};      // { menuItemId: [true|false, ...] } — did this unit choose the combo version
 let cartFlavors = {};    // { menuItemId: [flavor, flavor, ...] } — one entry per unit, in order added
-let cartComboFlavors = {}; // { menuItemId: [{menuItemId, name, flavor}, ...] } — chosen flavor for each flavored item included in the combo
+let cartComboFlavors = {}; // { menuItemId: [ [{menuItemId, name, flavor}, ...], ... ] } — one flavor-pick set per unit
 let pendingFlavorItemId = null;
 let selectedPayment = null;
 let recentOrders = [];
 let loaded = false;
 let pendingModId = null; // menuItemId awaiting mod/add-on selection
+let pendingModEditIndex = null; // null = configuring a new unit (append); a number = editing that existing unit in place
 let pendingModChoice = null; // chosen sub string or '' for skip
 let pendingComboFlavors = []; // working flavor picks while the customize modal is open, one per combo flavor slot
 
@@ -382,14 +389,28 @@ function flavorPriceRange(mi){
   return { min: Math.min(...prices), max: Math.max(...prices) };
 }
 
-// Effective per-unit price for a cart line: the combo price (if the customer
-// chose combo and one is set — falls back to the regular price otherwise),
-// plus any selected add-ons.
-function effectiveUnitPrice(mi, id){
+// Effective price for one specific unit of a cart line (idx into the
+// per-unit cartCombo/cartAddons arrays): the combo price (if that unit chose
+// combo and one is set — falls back to the regular price otherwise), plus
+// that unit's own selected add-ons. For a plain item with no per-unit
+// customization at all, idx can be omitted — both arrays will simply be
+// empty/undefined for its id, so this degrades to base price + no add-ons.
+function effectiveUnitPrice(mi, id, idx){
   if (!mi) return 0;
-  const base = (cartCombo[id] && mi.comboPrice > 0) ? mi.comboPrice : (mi.salePrice||0);
-  const addonsTotal = (cartAddons[id]||[]).reduce((s,a)=>s+(a.price||0),0);
+  const wantsCombo = Array.isArray(cartCombo[id]) ? !!cartCombo[id][idx] : false;
+  const base = (wantsCombo && mi.comboPrice > 0) ? mi.comboPrice : (mi.salePrice||0);
+  const addonsForUnit = (Array.isArray(cartAddons[id]) && cartAddons[id][idx]) || [];
+  const addonsTotal = addonsForUnit.reduce((s,a)=>s+(a.price||0),0);
   return base + addonsTotal;
+}
+
+// Formats a list of strings (one per unit) the same way summarizeFlavors
+// does, e.g. "2× No onions, 1× Extra cheese" — used for the compact
+// per-tile summary when units carry different sub/add-on/combo choices.
+function summarizeList(list){
+  const counts = {};
+  list.forEach(v => counts[v] = (counts[v]||0)+1);
+  return Object.entries(counts).map(([v,c]) => c>1 ? `${c}× ${v}` : v).join(', ');
 }
 
 function renderMenuGrid(){
@@ -408,20 +429,24 @@ function renderMenuGrid(){
     const comboItems = comboAvailable ? (mi.comboItems||[]) : [];
     const hasFlavors = itemHasFlavors(mi);
     const needsCustomization = itemNeedsCustomization(mi);
-    const chosenSub = cartMods[mi.id];
-    const chosenAddons = cartAddons[mi.id] || [];
-    const wantsCombo = qty > 0 && !!cartCombo[mi.id];
+    // Each of these is now one entry per unit — a tile can hold several
+    // differently-configured units of the same combo/customizable item, so
+    // the tile shows a rolled-up summary rather than a single shared value.
+    const modsChosen = (cartMods[mi.id] || []).filter(Boolean);
+    const addonsChosen = cartAddons[mi.id] || [];
+    const comboFlagsChosen = cartCombo[mi.id] || [];
+    const comboFlavorsChosen = cartComboFlavors[mi.id] || [];
     const flavorsChosen = cartFlavors[mi.id] || [];
+    const comboCountYes = comboFlagsChosen.filter(Boolean).length;
+    const wantsCombo = qty > 0 && comboCountYes > 0;
 
-    const subLabel = qty > 0 && hasMod && chosenSub ? `✓ Sub: ${chosenSub}` : '';
-    const addonLabel = qty > 0 && chosenAddons.length
-      ? `✓ ${chosenAddons.map(a=>a.name).join(', ')}` : '';
-    const comboFlavorPicks = cartComboFlavors[mi.id] || [];
-    const comboLabel = wantsCombo && comboItems.length
-      ? `✓ Combo: Includes ${comboItems.map(c=>{
-          const picks = comboFlavorPicks.filter(f=>f.menuItemId===c.menuItemId).map(f=>f.flavor);
-          return c.name+(c.qty>1?' ×'+c.qty:'')+(picks.length?' ('+picks.join(', ')+')':'');
-        }).join(', ')}` : '';
+    const subLabel = qty > 0 && hasMod && modsChosen.length ? `✓ Sub: ${summarizeList(modsChosen)}` : '';
+    const addonNames = addonsChosen.flatMap(a => (a||[]).map(x=>x.name));
+    const addonLabel = qty > 0 && addonNames.length ? `✓ ${summarizeList(addonNames)}` : '';
+    const comboFlavorNames = comboFlavorsChosen.flatMap(set => (set||[]).map(f=>f.flavor)).filter(Boolean);
+    const comboLabel = comboCountYes > 0 && comboItems.length
+      ? `✓ Combo ×${comboCountYes}${comboFlavorNames.length?' — '+summarizeList(comboFlavorNames):''}${comboCountYes<qty?`, Item-only ×${qty-comboCountYes}`:''}`
+      : '';
     const flavorLabel = flavorsChosen.length ? summarizeFlavors(flavorsChosen) : '';
 
     const fRangeRaw = (hasFlavors && !wantsCombo) ? flavorPriceRange(mi) : null;
@@ -474,6 +499,15 @@ function adj(id, delta){
     openFlavorPicker(id);
     return;
   }
+  // Customizable items (mod / add-ons / combo): every tap of + prompts for
+  // that unit's own configuration individually — same idea as flavors above
+  // — so ordering several of the same combo lets each one carry its own
+  // substitution, add-ons, and combo-flavor picks instead of silently
+  // sharing one configuration across every unit of that item.
+  if (delta > 0 && itemNeedsCustomization(mi)) {
+    openCustomizeModal(id);
+    return; // don't re-render yet — modal will trigger render on confirm
+  }
   const prev = cart[id]||0;
   const n = Math.max(0, prev+delta);
   if (n===0){
@@ -485,15 +519,14 @@ function adj(id, delta){
     delete cartFlavors[id];
   } else {
     cart[id]=n;
-    if (delta < 0 && cartFlavors[id]) {
-      cartFlavors[id] = cartFlavors[id].slice(0, n); // drop the most recently added flavor
-    }
-  }
-  // Show customize modal when going from 0→1 for an item with mods or add-ons
-  if (delta > 0 && prev === 0) {
-    if (itemNeedsCustomization(mi)) {
-      openCustomizeModal(id);
-      return; // don't re-render yet — modal will trigger render on confirm
+    // Dropping a unit removes its most-recently-added configuration so every
+    // per-unit array stays the same length as the remaining quantity.
+    if (delta < 0) {
+      if (cartFlavors[id]) cartFlavors[id] = cartFlavors[id].slice(0, n);
+      if (cartMods[id]) cartMods[id] = cartMods[id].slice(0, n);
+      if (cartAddons[id]) cartAddons[id] = cartAddons[id].slice(0, n);
+      if (cartCombo[id]) cartCombo[id] = cartCombo[id].slice(0, n);
+      if (cartComboFlavors[id]) cartComboFlavors[id] = cartComboFlavors[id].slice(0, n);
     }
   }
   renderMenuGrid();
@@ -502,11 +535,29 @@ function adj(id, delta){
 }
 
 // ── Item Customization (substitutions + add-ons) ───────────
-function openCustomizeModal(id) {
+// editIndex: omit (or null) to configure a brand-new unit of this item —
+// appended to the cart on confirm; pass an existing unit's index (used from
+// the cart panel) to edit that specific unit's configuration in place
+// instead of adding another one.
+function openCustomizeModal(id, editIndex) {
   const mi = menuItems.find(m=>m.id===id);
   if (!mi) return;
   pendingModId = id;
-  pendingModChoice = cartMods[id] || '';
+  pendingModEditIndex = (typeof editIndex === 'number') ? editIndex : null;
+
+  // Which existing unit (if any) to pre-fill from: the one being edited, or
+  // — when adding a new unit — the most recently added one, purely as a
+  // starting point the cashier can tweak (handy when ordering several of
+  // the same combo where only the drink flavor differs each time).
+  const templateIdx = (pendingModEditIndex !== null)
+    ? pendingModEditIndex
+    : ((cartCombo[id] || cartMods[id] || cartAddons[id] || []).length - 1);
+  const priorCombo = (cartCombo[id] && cartCombo[id][templateIdx]) || false;
+  const priorComboFlavors = (cartComboFlavors[id] && cartComboFlavors[id][templateIdx]) || [];
+  const priorMod = (cartMods[id] && cartMods[id][templateIdx]) || '';
+  const priorAddons = (cartAddons[id] && cartAddons[id][templateIdx]) || [];
+
+  pendingModChoice = priorMod;
 
   document.getElementById('mod-modal-title').textContent = esc(mi.name);
 
@@ -518,18 +569,17 @@ function openCustomizeModal(id) {
     const includesText = comboItems.length
       ? ' — includes ' + comboItems.map(c=>c.name+(c.qty>1?' ×'+c.qty:'')).join(', ')
       : '';
-    const current = !!cartCombo[id];
+    const current = priorCombo;
     const grid = document.getElementById('mod-combo-grid');
     grid.innerHTML = `
       <button class="mod-option-btn${!current?' selected':''}" data-comboval="no" onclick="selectComboOption(this)">Item only — $${(mi.salePrice||0).toFixed(2)}</button>
       <button class="mod-option-btn${current?' selected':''}" data-comboval="yes" onclick="selectComboOption(this)">Combo — $${comboPrice.toFixed(2)}${esc(includesText)}</button>
     `;
-    // Pre-fill any previously chosen combo flavors when re-opening to edit a line
+    // Pre-fill this unit's previously chosen combo flavors, if any
     const slots = getComboFlavorSlots(mi);
-    const existingFlavors = cartComboFlavors[id] || [];
     pendingComboFlavors = slots.map((slot, i) => {
       const priorForItem = slots.slice(0, i).filter(s => s.menuItemId === slot.menuItemId).length;
-      const picksForItem = existingFlavors.filter(f => f.menuItemId === slot.menuItemId);
+      const picksForItem = priorComboFlavors.filter(f => f.menuItemId === slot.menuItemId);
       return picksForItem[priorForItem] ? picksForItem[priorForItem].flavor : null;
     });
     renderComboFlavorSection(id, current);
@@ -568,7 +618,7 @@ function openCustomizeModal(id) {
   const addOns = mi.addOns || [];
   if (addOns.length) {
     addonSection.style.display = 'block';
-    const existing = cartAddons[id] || [];
+    const existing = priorAddons;
     const grid = document.getElementById('mod-addon-grid');
     grid.innerHTML = addOns.map((a, idx) => {
       const selected = existing.some(e => e.name === a.name);
@@ -647,49 +697,56 @@ function confirmMod() {
   if (!id) return;
   const mi = menuItems.find(m=>m.id===id);
 
+  let wantsCombo = false, comboFlavorSet = null;
   if (mi && mi.isCombo) {
     const sel = document.querySelector('#mod-combo-grid .mod-option-btn.selected');
-    const wantsCombo = sel ? sel.dataset.comboval === 'yes' : false;
+    wantsCombo = sel ? sel.dataset.comboval === 'yes' : false;
     if (wantsCombo) {
       const slots = getComboFlavorSlots(mi);
       if (slots.length && pendingComboFlavors.some(f => !f)) {
         showToast('Choose a flavor for each drink in the combo.', 'error');
         return;
       }
-      cartCombo[id] = true;
       if (slots.length) {
-        cartComboFlavors[id] = slots.map((slot, i) => ({ menuItemId: slot.menuItemId, name: slot.name, flavor: pendingComboFlavors[i] }));
-      } else {
-        delete cartComboFlavors[id];
+        comboFlavorSet = slots.map((slot, i) => ({ menuItemId: slot.menuItemId, name: slot.name, flavor: pendingComboFlavors[i] }));
       }
-    } else {
-      delete cartCombo[id];
-      delete cartComboFlavors[id];
     }
   }
 
+  let modChoice = null;
   if (mi && mi.modFlag) {
-    if (pendingModChoice) cartMods[id] = pendingModChoice;
-    else delete cartMods[id];
+    modChoice = pendingModChoice || null;
   }
 
+  const addonSet = [];
   if (mi && mi.addOns && mi.addOns.length) {
-    const selected = [];
     document.querySelectorAll('#mod-addon-grid .addon-option-btn.selected').forEach(btn => {
       const idx = parseInt(btn.dataset.idx, 10);
       if (mi.addOns[idx]) {
         const a = mi.addOns[idx];
-        selected.push({ itemId: a.itemId||null, name: a.name, price: a.price||0, servingsUsed: a.servingsUsed||0 });
+        addonSet.push({ itemId: a.itemId||null, name: a.name, price: a.price||0, servingsUsed: a.servingsUsed||0 });
       }
     });
-    if (selected.length) cartAddons[id] = selected;
-    else delete cartAddons[id];
   }
 
-  // This modal can be opened via a name-click before the item is in the cart
-  if (!cart[id]) cart[id] = 1;
+  const idx = pendingModEditIndex;
+  if (idx === null) {
+    // Adding a new unit — append to each per-unit array and bump the qty.
+    (cartCombo[id] = cartCombo[id]||[]).push(wantsCombo);
+    (cartComboFlavors[id] = cartComboFlavors[id]||[]).push(comboFlavorSet);
+    (cartMods[id] = cartMods[id]||[]).push(modChoice);
+    (cartAddons[id] = cartAddons[id]||[]).push(addonSet);
+    cart[id] = (cart[id]||0) + 1;
+  } else {
+    // Editing an existing unit in place — quantity doesn't change.
+    cartCombo[id][idx] = wantsCombo;
+    cartComboFlavors[id][idx] = comboFlavorSet;
+    cartMods[id][idx] = modChoice;
+    cartAddons[id][idx] = addonSet;
+  }
 
   pendingModId = null;
+  pendingModEditIndex = null;
   pendingModChoice = null;
   pendingComboFlavors = [];
   document.getElementById('mod-modal').classList.remove('visible');
@@ -700,6 +757,7 @@ function confirmMod() {
 
 function closeCustomizeModal() {
   pendingModId = null;
+  pendingModEditIndex = null;
   pendingModChoice = null;
   pendingComboFlavors = [];
   document.getElementById('mod-modal').classList.remove('visible');
@@ -715,7 +773,10 @@ function flavorStockRemaining(f) {
   const srv = f.servingsUsed || 1;
   const availServings = (inv.currentStock || 0) * (inv.servingsPerUnit || 1);
   const standaloneInCart = Object.values(cartFlavors).flat().filter(x => x === f.name).length;
-  const inCombosInCart = Object.values(cartComboFlavors).flat().filter(cf => cf && cf.flavor === f.name).length;
+  // cartComboFlavors is now [id] -> [ unit -> [ picks... ] ], so this needs
+  // to flatten two levels (one per id's units, one per unit's pick list) to
+  // reach the individual flavor-pick objects.
+  const inCombosInCart = Object.values(cartComboFlavors).flat(2).filter(cf => cf && cf.flavor === f.name).length;
   return Math.max(0, Math.floor(availServings / srv) - standaloneInCart - inCombosInCart);
 }
 
@@ -795,10 +856,43 @@ function renderCartPanel(){
   el.innerHTML = entries.map(([id,qty]) => {
     const mi = menuItems.find(m=>m.id===id);
     if (!mi) return '';
-    const mod = cartMods[id];
-    const addons = cartAddons[id] || [];
-    const addonsTotal = addons.reduce((s,a)=>s+(a.price||0),0);
-    const wantsCombo = !!cartCombo[id];
+
+    // Customizable items (mod / add-ons / combo): each unit can carry its
+    // own configuration, so each gets its own row — tapping a row's name
+    // edits that specific unit (openCustomizeModal(id, unit index)) rather
+    // than one shared config for the whole quantity.
+    if (itemNeedsCustomization(mi)) {
+      const mods = cartMods[id] || [];
+      const addonsList = cartAddons[id] || [];
+      const comboFlags = cartCombo[id] || [];
+      const comboFlavorsList = cartComboFlavors[id] || [];
+      const rows = [];
+      for (let i=0; i<qty; i++){
+        const mod = mods[i] || null;
+        const addons = addonsList[i] || [];
+        const wantsCombo = !!comboFlags[i];
+        const unitPrice = effectiveUnitPrice(mi, id, i);
+        subtotal += unitPrice;
+        const comboItems = (wantsCombo && mi.isCombo) ? (mi.comboItems||[]) : [];
+        const comboFlavorPicks = comboFlavorsList[i] || [];
+        const comboLine = comboItems.length
+          ? `🍱 Combo — Includes: ${comboItems.map(c=>{
+              const picks = comboFlavorPicks.filter(f=>f.menuItemId===c.menuItemId).map(f=>f.flavor);
+              return esc(c.name)+(c.qty>1?' ×'+c.qty:'')+(picks.length?' ('+picks.map(esc).join(', ')+')':'');
+            }).join(', ')}`
+          : '';
+        rows.push(`<div class="cart-item" style="flex-wrap:wrap">
+          <span class="cart-item-name" style="cursor:pointer" onclick="openCustomizeModal('${id}', ${i})">${esc(mi.name)}</span>
+          <span class="cart-item-qty">× 1</span>
+          <span class="cart-item-sub">${unitPrice>0?'$'+unitPrice.toFixed(2):'—'}</span>
+          ${mod?`<div style="width:100%" class="cart-item-mod">↳ Sub: ${esc(mod)}</div>`:''}
+          ${addons.length?`<div style="width:100%" class="cart-item-addon">↳ + ${addons.map(a=>esc(a.name)+' ($'+(a.price||0).toFixed(2)+')').join(', ')}</div>`:''}
+          ${comboLine?`<div style="width:100%" class="cart-item-combo">↳ ${comboLine}</div>`:''}
+        </div>`);
+      }
+      return rows.join('');
+    }
+
     const flavors = cartFlavors[id] || [];
 
     // Flavored items can each carry their own price, so total the line by
@@ -807,7 +901,7 @@ function renderCartPanel(){
     if (flavors.length) {
       const counts = {};
       flavors.forEach(f => counts[f] = (counts[f]||0)+1);
-      sub = Object.entries(counts).reduce((s,[f,c]) => s + c*(effectiveFlavorPrice(mi,f)+addonsTotal), 0);
+      sub = Object.entries(counts).reduce((s,[f,c]) => s + c*effectiveFlavorPrice(mi,f), 0);
       flavorLine = `🥤 ${Object.entries(counts).map(([f,c]) =>
         `${c>1?c+'× ':''}${esc(f)} ($${effectiveFlavorPrice(mi,f).toFixed(2)})`
       ).join(', ')}`;
@@ -816,24 +910,12 @@ function renderCartPanel(){
     }
     subtotal += sub;
 
-    const comboItems = (wantsCombo && mi.isCombo) ? (mi.comboItems||[]) : [];
-    const comboFlavorPicks = cartComboFlavors[id] || [];
-    const comboLine = comboItems.length
-      ? `🍱 Combo — Includes: ${comboItems.map(c=>{
-          const picks = comboFlavorPicks.filter(f=>f.menuItemId===c.menuItemId).map(f=>f.flavor);
-          return esc(c.name)+(c.qty>1?' ×'+c.qty:'')+(picks.length?' ('+picks.map(esc).join(', ')+')':'');
-        }).join(', ')}`
-      : '';
-    const nameClickFn = itemHasFlavors(mi) ? `openFlavorPicker('${id}')`
-      : itemNeedsCustomization(mi) ? `openCustomizeModal('${id}')` : '';
+    const nameClickFn = itemHasFlavors(mi) ? `openFlavorPicker('${id}')` : '';
     const nameClick = nameClickFn ? ` style="cursor:pointer" onclick="${nameClickFn}"` : '';
     return `<div class="cart-item" style="flex-wrap:wrap">
       <span class="cart-item-name"${nameClick}>${esc(mi.name)}</span>
       <span class="cart-item-qty">× ${qty}</span>
       <span class="cart-item-sub">${sub>0?'$'+sub.toFixed(2):'—'}</span>
-      ${mod?`<div style="width:100%" class="cart-item-mod">↳ Sub: ${esc(mod)}</div>`:''}
-      ${addons.length?`<div style="width:100%" class="cart-item-addon">↳ + ${addons.map(a=>esc(a.name)+' ($'+(a.price||0).toFixed(2)+')').join(', ')}</div>`:''}
-      ${comboLine?`<div style="width:100%" class="cart-item-combo">↳ ${comboLine}</div>`:''}
       ${flavorLine?`<div style="width:100%;color:#f472b6" class="cart-item-addon">↳ ${flavorLine}</div>`:''}
     </div>`;
   }).join('');
@@ -920,25 +1002,48 @@ async function placeOrder(){
     const items = [];
     Object.entries(cartSnap).forEach(([id,qty]) => {
       const mi = menuItems.find(m=>m.id===id);
-      const mod = cartModsSnap[id] || null;
-      const addOns = cartAddonsSnap[id] || [];
-      const addOnsTotal = addOns.reduce((s,a)=>s+(a.price||0),0);
-      const wantsCombo = !!cartComboSnap[id];
+
+      if (itemNeedsCustomization(mi)) {
+        // Each unit of a customizable item (mod / add-ons / combo) can carry
+        // its own configuration, so each becomes its own order line (qty 1)
+        // instead of one shared line covering the whole quantity — this is
+        // what lets two of the same combo go out with different substitutions,
+        // add-ons, or combo-flavor picks.
+        const mods = cartModsSnap[id] || [];
+        const addonsList = cartAddonsSnap[id] || [];
+        const comboFlags = cartComboSnap[id] || [];
+        const comboFlavorsList = cartComboFlavorsSnap[id] || [];
+        for (let i=0; i<qty; i++){
+          const mod = mods[i] || null;
+          const addOns = addonsList[i] || [];
+          const addOnsTotal = addOns.reduce((s,a)=>s+(a.price||0),0);
+          const wantsCombo = !!comboFlags[i];
+          const unitPrice = effectiveUnitPrice(mi, id, i);
+          const comboFlavorPicks = comboFlavorsList[i] || [];
+          const comboIncludes = (wantsCombo && mi?.isCombo && mi.comboItems && mi.comboItems.length)
+            ? mi.comboItems.map(c=>{
+                const flavors = comboFlavorPicks.filter(f=>f.menuItemId===c.menuItemId).map(f=>f.flavor);
+                return { menuItemId:c.menuItemId, name:c.name, qty:c.qty||1, ...(flavors.length?{flavors}:{}) };
+              })
+            : null;
+          const sub = unitPrice;
+          subtotal += sub;
+          items.push({
+            menuItemId:id, menuItemName:mi?.name||'?',
+            unitPrice:unitPrice-addOnsTotal,
+            qty:1, subtotal:sub,
+            ...(mod?{mod}:{}),
+            ...(addOns.length?{addOns, addOnsTotal}:{}),
+            ...(comboIncludes?{isCombo:true, comboIncludes}:{})
+          });
+        }
+        return;
+      }
+
+      // Plain items and standalone-flavor items (no mod/add-ons/combo) keep
+      // the existing grouped-by-quantity (or grouped-by-flavor) behavior.
       const unitPrice = effectiveUnitPrice(mi, id);
-      const comboFlavorPicks = cartComboFlavorsSnap[id] || [];
-      const comboIncludes = (wantsCombo && mi?.isCombo && mi.comboItems && mi.comboItems.length)
-        ? mi.comboItems.map(c=>{
-            const flavors = comboFlavorPicks.filter(f=>f.menuItemId===c.menuItemId).map(f=>f.flavor);
-            return { menuItemId:c.menuItemId, name:c.name, qty:c.qty||1, ...(flavors.length?{flavors}:{}) };
-          })
-        : null;
-      const baseLine = {
-        menuItemId:id, menuItemName:mi?.name||'?',
-        unitPrice:unitPrice-addOnsTotal,
-        ...(mod?{mod}:{}),
-        ...(addOns.length?{addOns, addOnsTotal}:{}),
-        ...(comboIncludes?{isCombo:true, comboIncludes}:{})
-      };
+      const baseLine = { menuItemId:id, menuItemName:mi?.name||'?', unitPrice };
 
       const flavors = cartFlavorsSnap[id];
       if (flavors && flavors.length) {
@@ -947,10 +1052,10 @@ async function placeOrder(){
         const counts = {};
         flavors.forEach(f => counts[f] = (counts[f]||0)+1);
         Object.entries(counts).forEach(([flavor, flavorQty]) => {
-          const flavorUnitPrice = effectiveFlavorPrice(mi, flavor) + addOnsTotal;
+          const flavorUnitPrice = effectiveFlavorPrice(mi, flavor);
           const sub = flavorQty*flavorUnitPrice;
           subtotal += sub;
-          items.push({ ...baseLine, unitPrice:flavorUnitPrice-addOnsTotal, qty:flavorQty, subtotal:sub, flavor });
+          items.push({ ...baseLine, unitPrice:flavorUnitPrice, qty:flavorQty, subtotal:sub, flavor });
         });
       } else {
         const sub = qty*unitPrice;
