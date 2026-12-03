@@ -566,16 +566,15 @@
   <div class="tab-panel" id="panel-recap">
     <div class="section-header">
       <div class="section-title">📋 Daily Recap</div>
-      <button class="btn btn-primary" onclick="openRecapModal()">+ Log Daily Sales</button>
     </div>
     <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px">
-      Log how many of each menu item you sold. Ingredient inventory is deducted automatically and revenue is logged to Finances.
+      Built automatically from orders placed at the Order Station — nothing to enter by hand. Every item sold that day, its cost and profit, the ingredients it used, and what to buy before the next event. Click a date to see the full breakdown.
     </p>
     <div class="card" style="padding:0;overflow:hidden">
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Date</th><th>Note</th><th>Items Sold</th><th>Revenue</th><th>Est. Cost</th><th>Gross Profit</th><th></th>
+            <th>Date</th><th>Location</th><th>Orders</th><th>Items Sold</th><th>Gross Revenue</th><th>Est. COGS</th><th>Gross Profit</th><th></th>
           </tr></thead>
           <tbody id="recap-history-body"></tbody>
         </table>
@@ -912,47 +911,45 @@
   </div>
 </div>
 
-<!-- Daily Recap Modal -->
-<div class="modal-backdrop" id="recap-modal-backdrop">
-  <div class="modal" style="max-width:580px">
+<!-- Event Location Modal -->
+<div class="modal-backdrop" id="location-modal-backdrop">
+  <div class="modal" style="max-width:420px">
     <div class="modal-header">
-      <div class="modal-title">Log Daily Sales</div>
-      <button class="modal-close" onclick="closeModal('recap-modal-backdrop')">×</button>
+      <div class="modal-title">Event Location</div>
+      <button class="modal-close" onclick="closeModal('location-modal-backdrop')">×</button>
     </div>
     <div class="modal-body">
-      <div class="form-grid">
-        <div class="form-row">
-          <div class="form-group">
-            <label>Date *</label>
-            <input type="date" id="recap-date">
-          </div>
-          <div class="form-group">
-            <label>Note (optional)</label>
-            <input type="text" id="recap-note" placeholder="e.g. Saturday Farmers Market">
-          </div>
-        </div>
-        <div>
-          <div class="section-divider">How many of each item did you sell?</div>
-          <div id="recap-line-items" style="margin-top:8px"></div>
-        </div>
-        <div id="recap-preview" style="display:none;background:var(--surface-3);border-radius:var(--radius);padding:14px">
-          <div class="card-title" style="margin-bottom:10px">📊 Summary</div>
-          <div class="form-row-3">
-            <div><div class="stat-label">Total Items</div><div class="bold" id="recap-prev-qty">—</div></div>
-            <div><div class="stat-label">Revenue</div><div class="bold text-success" id="recap-prev-rev">—</div></div>
-            <div><div class="stat-label">Est. Cost</div><div class="bold text-danger" id="recap-prev-cost">—</div></div>
-          </div>
-          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
-            <div class="stat-label">Gross Profit</div>
-            <div class="bold" style="font-size:20px" id="recap-prev-profit">—</div>
-          </div>
-          <div class="form-hint" style="margin-top:10px">Submitting will deduct ingredient servings from inventory and log revenue to Finances.</div>
-        </div>
+      <div class="form-group">
+        <label>Date</label>
+        <div class="bold" id="location-modal-date">—</div>
+      </div>
+      <div class="form-group">
+        <label>Location Name</label>
+        <input type="text" id="location-modal-input" placeholder="e.g. Saturday Farmers Market">
       </div>
     </div>
     <div class="modal-footer">
-      <button class="btn btn-ghost" onclick="closeModal('recap-modal-backdrop')">Cancel</button>
-      <button class="btn btn-primary" onclick="submitRecap()">✅ Submit Recap</button>
+      <button class="btn btn-ghost" onclick="closeModal('location-modal-backdrop')">Cancel</button>
+      <button class="btn btn-primary" onclick="saveEventLocation()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Day Detail Modal -->
+<div class="modal-backdrop" id="recap-detail-modal-backdrop">
+  <div class="modal" style="max-width:860px">
+    <div class="modal-header">
+      <div>
+        <div class="modal-title" id="recap-detail-title">—</div>
+        <div style="font-size:13px;color:var(--text-muted);margin-top:2px">
+          📍 <span id="recap-detail-location">No location set</span>
+          <button class="btn btn-ghost btn-sm" style="margin-left:6px;padding:2px 8px" onclick="openLocationModal(currentRecapDetailDate)">✎ Edit</button>
+        </div>
+      </div>
+      <button class="modal-close" onclick="closeModal('recap-detail-modal-backdrop')">×</button>
+    </div>
+    <div class="modal-body" id="recap-detail-body">
+      <!-- populated by renderRecapDetail() -->
     </div>
   </div>
 </div>
@@ -979,8 +976,8 @@ const db = firebase.database();
 // ══════════════════════════════════════════════════════
 //  IN-MEMORY STATE  (populated by real-time listeners)
 // ══════════════════════════════════════════════════════
-let _st = { items: {}, transactions: {}, finances: {}, menuItems: {}, salesSessions: {} };
-let _rdy = { items: false, transactions: false, finances: false, menuItems: false, salesSessions: false };
+let _st = { items: {}, transactions: {}, finances: {}, menuItems: {}, salesSessions: {}, orders: {}, eventDays: {} };
+let _rdy = { items: false, transactions: false, finances: false, menuItems: false, salesSessions: false, orders: false, eventDays: false };
 let editingItemId = null;
 let stockDirection = 'in';
 let stockQtyMode = 'units'; // 'units' or 'servings'
@@ -989,14 +986,14 @@ function getData(key) {
   return Object.values(_st[key] || {}).filter(Boolean);
 }
 function isReady() {
-  return _rdy.items && _rdy.transactions && _rdy.finances && _rdy.menuItems && _rdy.salesSessions;
+  return _rdy.items && _rdy.transactions && _rdy.finances && _rdy.menuItems && _rdy.salesSessions && _rdy.orders && _rdy.eventDays;
 }
 
 // ══════════════════════════════════════════════════════
 //  FIREBASE LISTENERS
 // ══════════════════════════════════════════════════════
 function initListeners() {
-  ['items','transactions','finances','menuItems','salesSessions'].forEach(key => {
+  ['items','transactions','finances','menuItems','salesSessions','orders','eventDays'].forEach(key => {
     db.ref(key).on('value', snap => {
       _st[key] = snap.val() || {};
       _rdy[key] = true;
@@ -2357,203 +2354,265 @@ function getEffectiveIngredients(mi, allMenuItems) {
 }
 
 // ══════════════════════════════════════════════════════
-//  DAILY RECAP
+//  DAILY RECAP  (auto-built read-only report — see /areas/food-wagon.md)
+//  Pulls real orders placed at the Order Station and groups them by the
+//  truck's local calendar day. Nothing here writes to inventory or
+//  finances — all of that now happens live in the order station itself
+//  (deductOrderStock there is the single source of truth for what left
+//  the truck). This just reads it back out as a report.
 // ══════════════════════════════════════════════════════
-let recapLines = {}; // menuItemId → qty
+let currentRecapDetailDate = null;
 
-function openRecapModal() {
-  recapLines = {};
-  document.getElementById('recap-date').value = new Date().toISOString().split('T')[0];
-  document.getElementById('recap-note').value = '';
-  renderRecapLineItems();
-  document.getElementById('recap-preview').style.display = 'none';
-  openModal('recap-modal-backdrop');
+// Groups by the LOCAL calendar day the order was placed on (not UTC), so an
+// evening event near midnight doesn't get misattributed to the next day.
+function localDateKey(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return null;
+  const y = d.getFullYear(), m = String(d.getMonth()+1).padStart(2,'0'), day = String(d.getDate()).padStart(2,'0');
+  return `${y}-${m}-${day}`;
 }
 
-function renderRecapLineItems() {
-  const menuItems = getData('menuItems');
-  const container = document.getElementById('recap-line-items');
-  if (!menuItems.length) {
-    container.innerHTML = `<div style="color:var(--text-muted);font-size:13px;padding:16px;text-align:center">
-      No menu items defined. <a href="#" onclick="closeModal('recap-modal-backdrop');switchTab('menu')" style="color:var(--primary-light)">Build your menu first →</a>
-    </div>`;
-    return;
+// Mirrors the order station's deductOrderStock() merge logic exactly, but
+// only computes what inventory a line used — it never writes anything.
+function lineIngredientUsage(line, menuItemsArr, invItemsArr) {
+  const usage = []; // { itemId, name, servings }
+  const add = (itemId, name, servings) => { if (itemId && servings > 0) usage.push({ itemId, name, servings }); };
+  const mi = menuItemsArr.find(m => m.id === line.menuItemId);
+  if (mi) (mi.ingredients||[]).forEach(ing => add(ing.itemId, ing.itemName, (ing.servingsUsed||0)*line.qty));
+  (line.addOns||[]).forEach(a => add(a.itemId, a.name, (a.servingsUsed||0)*line.qty));
+  if (line.flavor && mi) {
+    const fl = (mi.flavors||[]).find(f => (typeof f==='string'?f:f.name)===line.flavor);
+    if (fl && typeof fl==='object' && fl.itemId) add(fl.itemId, fl.name, (fl.servingsUsed||1)*line.qty);
   }
-  container.innerHTML = menuItems.map(mi => `
-    <div class="recap-line-row">
-      <div class="recap-line-name">
-        <strong>${esc(mi.name)}</strong>
-        ${mi.salePrice > 0 ? `<span class="text-muted" style="font-size:11px"> · $${mi.salePrice.toFixed(2)} each</span>` : ''}
-        <div style="font-size:11px;color:var(--text-muted);margin-top:2px">
-          ${(mi.ingredients||[]).map(ing => `${esc(ing.itemName||'?')} × ${ing.servingsUsed} srv`).join(' &nbsp;+&nbsp; ')}
-        </div>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px">
-        <input type="number" id="recap-qty-${mi.id}" value="" placeholder="0" min="0" step="1"
-          oninput="onRecapQtyChange('${mi.id}',this)"
-          style="width:80px;background:var(--surface-3);border:1px solid var(--border-light);border-radius:var(--radius);color:var(--text);padding:7px 10px;font-size:13px">
-        <span class="text-muted" style="font-size:12px">sold</span>
-      </div>
-    </div>
-  `).join('');
+  if (line.isCombo && line.comboIncludes) {
+    line.comboIncludes.forEach(c => {
+      const inclMi = menuItemsArr.find(m=>m.id===c.menuItemId);
+      if (!inclMi) return;
+      (inclMi.ingredients||[]).forEach(ing => add(ing.itemId, ing.itemName, (ing.servingsUsed||0)*(c.qty||1)*line.qty));
+      (c.flavors||[]).forEach(flavorName => {
+        const fl = (inclMi.flavors||[]).find(f=>(typeof f==='string'?f:f.name)===flavorName);
+        if (fl && typeof fl==='object' && fl.itemId) add(fl.itemId, fl.name, (fl.servingsUsed||1)*line.qty);
+      });
+    });
+  }
+  return usage;
 }
 
-function onRecapQtyChange(menuItemId, input) {
-  const qty = parseInt(input.value) || 0;
-  if (qty > 0) recapLines[menuItemId] = qty;
-  else delete recapLines[menuItemId];
-  calcRecapPreview();
+function usageCost(usage, invItemsArr) {
+  return usage.reduce((sum,u) => {
+    const inv = invItemsArr.find(i=>i.id===u.itemId);
+    if (!inv || !inv.servingsPerUnit) return sum;
+    return sum + (u.servings/inv.servingsPerUnit)*(inv.unitCost||0);
+  }, 0);
 }
 
-function calcRecapPreview() {
-  const preview = document.getElementById('recap-preview');
+function getOrdersByDate() {
+  const byDate = {};
+  getData('orders').forEach(o => {
+    const key = localDateKey(o.createdAt);
+    if (!key) return;
+    (byDate[key] = byDate[key]||[]).push(o);
+  });
+  return byDate;
+}
+
+function getEventLocation(dateKey) {
+  const rec = _st.eventDays && _st.eventDays[dateKey];
+  return rec ? (rec.location || '') : '';
+}
+
+// Builds the full report for one calendar day: revenue/cost/profit overall,
+// per product, and the raw ingredient usage behind it all.
+function computeDaySummary(dateKey, orders) {
   const menuItems = getData('menuItems');
   const invItems = getData('items');
-  let totalRevenue = 0, totalCost = 0, totalQty = 0;
+  let grossRevenue = 0, totalIncl = 0, totalCost = 0, itemsSold = 0;
+  const productMap = {};    // key -> {name, qty, revenue, cost}
+  const ingredientMap = {}; // itemId -> {name, servings}
 
-  for (const [menuItemId, qty] of Object.entries(recapLines)) {
-    const mi = menuItems.find(m => m.id === menuItemId);
-    if (!mi || qty <= 0) continue;
-    totalQty += qty;
-    totalRevenue += qty * (mi.salePrice || 0);
-    // Combo is an optional per-order upsell now, tracked by the order station —
-    // the recap's flat quantity can't tell combo sales from à la carte ones, so
-    // only this item's own ingredients are deducted here.
-    for (const ing of (mi.ingredients || [])) {
-      const inv = invItems.find(i => i.id === ing.itemId);
-      if (!inv || !inv.servingsPerUnit) continue;
-      const unitsUsed = (qty * ing.servingsUsed) / inv.servingsPerUnit;
-      totalCost += unitsUsed * (inv.unitCost || 0);
-    }
-  }
-
-  if (!totalQty) { preview.style.display = 'none'; return; }
-  const profit = totalRevenue - totalCost;
-  document.getElementById('recap-prev-qty').textContent = totalQty + ' items';
-  document.getElementById('recap-prev-rev').textContent = '$' + totalRevenue.toFixed(2);
-  document.getElementById('recap-prev-cost').textContent = '$' + totalCost.toFixed(2);
-  document.getElementById('recap-prev-profit').textContent = '$' + profit.toFixed(2);
-  document.getElementById('recap-prev-profit').style.color = profit >= 0 ? 'var(--success)' : 'var(--danger)';
-  preview.style.display = '';
-}
-
-function submitRecap() {
-  const date = document.getElementById('recap-date').value;
-  if (!date) { showToast('Please select a date.', 'error'); return; }
-  const lines = Object.entries(recapLines).filter(([,qty]) => qty > 0);
-  if (!lines.length) { showToast('Enter at least one item sold.', 'error'); return; }
-
-  const menuItems = getData('menuItems');
-  const invItems = getData('items');
-  const now = new Date().toISOString();
-  const note = document.getElementById('recap-note').value.trim();
-  const writes = [];
-  let totalRevenue = 0, totalCost = 0;
-  const sessionLines = [];
-
-  for (const [menuItemId, qty] of lines) {
-    const mi = menuItems.find(m => m.id === menuItemId);
-    if (!mi) continue;
-    const lineRevenue = qty * (mi.salePrice || 0);
-    totalRevenue += lineRevenue;
-    let lineCost = 0;
-
-    // Deduct this item's own ingredients only — combo contents are deducted
-    // in real time by the order station when a combo is actually selected.
-    for (const ing of (mi.ingredients || [])) {
-      const inv = invItems.find(i => i.id === ing.itemId);
-      if (!inv) continue;
-      const spu = inv.servingsPerUnit || 0;
-      const totalServings = qty * ing.servingsUsed;
-      const unitsDeducted = spu > 0 ? totalServings / spu : 0;
-      const ingCost = unitsDeducted * (inv.unitCost || 0);
-      lineCost += ingCost;
-      totalCost += ingCost;
-
-      if (unitsDeducted > 0) {
-        const newStock = (inv.currentStock || 0) - unitsDeducted;
-        writes.push(db.ref('items/' + inv.id).update({ currentStock: newStock }));
-        const txId = uuid();
-        writes.push(db.ref('transactions/' + txId).set({
-          id: txId, date,
-          itemId: inv.id, itemName: inv.name,
-          type: 'out',
-          qty: unitsDeducted, servings: totalServings,
-          unitCost: inv.unitCost || 0,
-          totalCost: ingCost,
-          note: `Daily Recap: ${mi.name} × ${qty}${note ? ' · ' + note : ''}`,
-          source: 'daily-recap',
-          createdAt: now
-        }));
+  orders.forEach(o => {
+    totalIncl += o.total || 0;
+    (o.items || []).forEach(line => {
+      const lineRevenue = line.subtotal || 0;
+      grossRevenue += lineRevenue;
+      itemsSold += line.qty || 0;
+      const usage = lineIngredientUsage(line, menuItems, invItems);
+      const cost = usageCost(usage, invItems);
+      totalCost += cost;
+      usage.forEach(u => {
+        if (!ingredientMap[u.itemId]) ingredientMap[u.itemId] = { name: u.name, servings: 0 };
+        ingredientMap[u.itemId].servings += u.servings;
+      });
+      const pKey = line.menuItemId + (line.flavor?' · '+line.flavor:'') + (line.isCombo?' (combo)':'');
+      if (!productMap[pKey]) {
+        productMap[pKey] = {
+          name: (line.menuItemName||'?') + (line.flavor?' — '+line.flavor:'') + (line.isCombo?' (Combo)':''),
+          qty: 0, revenue: 0, cost: 0
+        };
       }
-    }
+      productMap[pKey].qty += line.qty || 0;
+      productMap[pKey].revenue += lineRevenue;
+      productMap[pKey].cost += cost;
+    });
+  });
 
-    // Log revenue per menu item to Finances
-    if (lineRevenue > 0) {
-      const finId = uuid();
-      writes.push(db.ref('finances/' + finId).set({
-        id: finId, date,
-        type: 'income', category: 'Food Sales',
-        description: `${mi.name} × ${qty}${note ? ' — ' + note : ''}`,
-        amount: lineRevenue, createdAt: now
-      }));
-    }
+  return {
+    dateKey, orderCount: orders.length, itemsSold,
+    grossRevenue, totalIncl, totalCost, grossProfit: grossRevenue - totalCost,
+    products: Object.values(productMap).sort((a,b) => b.revenue - a.revenue),
+    ingredients: Object.entries(ingredientMap).map(([itemId,v]) => ({ itemId, ...v })).sort((a,b) => a.name.localeCompare(b.name))
+  };
+}
 
-    sessionLines.push({ menuItemId, menuItemName: mi.name, qty, revenue: lineRevenue, cost: lineCost });
-  }
-
-  // Save session summary
-  const sessionId = uuid();
-  writes.push(db.ref('salesSessions/' + sessionId).set({
-    id: sessionId, date, note,
-    lines: sessionLines,
-    totalRevenue, totalCost,
-    grossProfit: totalRevenue - totalCost,
-    createdAt: now
-  }));
-
-  Promise.all(writes)
-    .then(() => {
-      closeModal('recap-modal-backdrop');
-      showToast(`✅ Recap saved! $${totalRevenue.toFixed(2)} revenue · $${(totalRevenue - totalCost).toFixed(2)} profit.`, 'success');
-    })
-    .catch(e => showToast('Error saving recap: ' + e.message, 'error'));
+// For each ingredient used that day, suggests buying enough to cover one
+// more event just like it, on top of whatever is currently on hand.
+function suggestedPurchases(dayIngredients, invItemsArr) {
+  return dayIngredients.map(ing => {
+    const inv = invItemsArr.find(i => i.id === ing.itemId);
+    if (!inv || !inv.servingsPerUnit) return null;
+    const unitsUsed = ing.servings / inv.servingsPerUnit;
+    const currentStock = inv.currentStock || 0;
+    const suggested = Math.max(0, unitsUsed - currentStock);
+    return { itemId: ing.itemId, name: ing.name, unit: inv.unit, unitsUsed, currentStock, suggested, cost: suggested * (inv.unitCost||0) };
+  }).filter(Boolean).sort((a,b) => b.suggested - a.suggested);
 }
 
 function renderDailyRecap() {
-  const sessions = getData('salesSessions').sort((a,b) => b.date.localeCompare(a.date));
   const tbody = document.getElementById('recap-history-body');
   if (!tbody) return;
-  if (!sessions.length) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:32px;color:var(--text-muted)">No daily recaps yet. <button class="btn btn-primary btn-sm" onclick="openRecapModal()">Log your first day</button></td></tr>`;
+  const byDate = getOrdersByDate();
+  const dateKeys = Object.keys(byDate).sort((a,b) => b.localeCompare(a));
+  if (!dateKeys.length) {
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:32px;color:var(--text-muted)">No orders yet. Once sales come in from the Order Station, each day will show up here automatically.</td></tr>`;
     return;
   }
-  tbody.innerHTML = sessions.map(s => {
-    const lines = s.lines || [];
-    const profitColor = (s.grossProfit||0) >= 0 ? 'text-success' : 'text-danger';
+  tbody.innerHTML = dateKeys.map(dateKey => {
+    const summary = computeDaySummary(dateKey, byDate[dateKey]);
+    const location = getEventLocation(dateKey);
+    const profitColor = summary.grossProfit >= 0 ? 'text-success' : 'text-danger';
     return `<tr>
-      <td>${fmtDate(s.date)}</td>
-      <td class="text-muted">${esc(s.note||'—')}</td>
-      <td><div style="display:flex;flex-wrap:wrap;gap:4px">${lines.map(l => `<span class="chip">${esc(l.menuItemName)} × ${l.qty}</span>`).join('')}</div></td>
-      <td class="text-success bold">$${(s.totalRevenue||0).toFixed(2)}</td>
-      <td class="text-danger">$${(s.totalCost||0).toFixed(2)}</td>
-      <td class="${profitColor} bold">$${(s.grossProfit||0).toFixed(2)}</td>
-      <td><button class="btn btn-danger btn-icon btn-sm" onclick="deleteRecap('${s.id}')">🗑️</button></td>
+      <td><a href="#" onclick="event.preventDefault();openDayDetail('${dateKey}')" style="color:var(--text);text-decoration:none;font-weight:600">${fmtDate(dateKey)}</a></td>
+      <td>
+        ${location ? esc(location) : '<span class="text-muted">—</span>'}
+        <button class="btn btn-ghost btn-sm" style="padding:2px 7px" onclick="openLocationModal('${dateKey}')">✎</button>
+      </td>
+      <td>${summary.orderCount}</td>
+      <td>${summary.itemsSold}</td>
+      <td class="text-success bold">$${summary.grossRevenue.toFixed(2)}</td>
+      <td class="text-danger">$${summary.totalCost.toFixed(2)}</td>
+      <td class="${profitColor} bold">$${summary.grossProfit.toFixed(2)}</td>
+      <td><button class="btn btn-ghost btn-sm" onclick="openDayDetail('${dateKey}')">View →</button></td>
     </tr>`;
   }).join('');
 }
 
-function deleteRecap(id) {
-  const s = getData('salesSessions').find(x => x.id === id);
-  if (!s) return;
-  document.getElementById('confirm-msg').textContent =
-    `Delete daily recap for ${fmtDate(s.date)}? Note: inventory deductions from this recap will NOT be automatically reversed.`;
-  document.getElementById('confirm-btn').onclick = () => {
-    db.ref('salesSessions/' + id).remove();
-    closeModal('confirm-modal-backdrop');
-    showToast('Daily recap deleted.', 'info');
-  };
-  openModal('confirm-modal-backdrop');
+// ── Location modal ──
+function openLocationModal(dateKey) {
+  currentRecapDetailDate = dateKey;
+  document.getElementById('location-modal-date').textContent = fmtDate(dateKey);
+  document.getElementById('location-modal-input').value = getEventLocation(dateKey);
+  openModal('location-modal-backdrop');
+}
+
+function saveEventLocation() {
+  const dateKey = currentRecapDetailDate;
+  if (!dateKey) return;
+  const location = document.getElementById('location-modal-input').value.trim();
+  db.ref('eventDays/' + dateKey).set({ date: dateKey, location })
+    .then(() => {
+      closeModal('location-modal-backdrop');
+      showToast('Location saved.', 'success');
+      // If the day detail view is open for this date, refresh its header too
+      if (document.getElementById('recap-detail-modal-backdrop').classList.contains('open')) {
+        document.getElementById('recap-detail-location').textContent = location || 'No location set';
+      }
+    })
+    .catch(e => showToast('Error: ' + e.message, 'error'));
+}
+
+// ── Day detail modal ──
+function openDayDetail(dateKey) {
+  currentRecapDetailDate = dateKey;
+  const byDate = getOrdersByDate();
+  const orders = byDate[dateKey] || [];
+  const summary = computeDaySummary(dateKey, orders);
+  const location = getEventLocation(dateKey);
+
+  document.getElementById('recap-detail-title').textContent = fmtDate(dateKey);
+  document.getElementById('recap-detail-location').textContent = location || 'No location set';
+
+  const invItems = getData('items');
+  const purchases = suggestedPurchases(summary.ingredients, invItems);
+  const totalRestockCost = purchases.reduce((s,p) => s+p.cost, 0);
+  const margin = summary.grossRevenue > 0 ? ((summary.grossProfit/summary.grossRevenue)*100).toFixed(0)+'%' : '—';
+
+  document.getElementById('recap-detail-body').innerHTML = `
+    <div class="form-row-3" style="margin-bottom:8px">
+      <div><div class="stat-label">Orders</div><div class="bold">${summary.orderCount}</div></div>
+      <div><div class="stat-label">Items Sold</div><div class="bold">${summary.itemsSold}</div></div>
+      <div><div class="stat-label">Margin</div><div class="bold">${margin}</div></div>
+    </div>
+    <div class="form-row-3" style="margin-bottom:20px">
+      <div><div class="stat-label">Gross Revenue</div><div class="bold text-success">$${summary.grossRevenue.toFixed(2)}</div></div>
+      <div><div class="stat-label">Total Collected (incl. tax)</div><div class="bold">$${summary.totalIncl.toFixed(2)}</div></div>
+      <div><div class="stat-label">Est. COGS / Gross Profit</div><div class="bold"><span class="text-danger">$${summary.totalCost.toFixed(2)}</span> / <span class="${summary.grossProfit>=0?'text-success':'text-danger'}">$${summary.grossProfit.toFixed(2)}</span></div></div>
+    </div>
+
+    <div class="section-divider">🍔 Per-Product Breakdown</div>
+    <div class="table-wrap" style="margin:10px 0 20px">
+      <table>
+        <thead><tr><th>Product</th><th>Qty Sold</th><th>Revenue</th><th>Est. Cost</th><th>Profit</th><th>Margin</th></tr></thead>
+        <tbody>
+          ${summary.products.length ? summary.products.map(p => {
+            const profit = p.revenue - p.cost;
+            const m = p.revenue > 0 ? ((profit/p.revenue)*100).toFixed(0)+'%' : '—';
+            return `<tr>
+              <td>${esc(p.name)}</td><td>${p.qty}</td>
+              <td class="text-success">$${p.revenue.toFixed(2)}</td>
+              <td class="text-danger">$${p.cost.toFixed(2)}</td>
+              <td class="${profit>=0?'text-success':'text-danger'}">$${profit.toFixed(2)}</td>
+              <td>${m}</td>
+            </tr>`;
+          }).join('') : '<tr><td colspan="6" class="text-muted" style="text-align:center;padding:16px">No items sold this day.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section-divider">🧾 Ingredient Usage</div>
+    <div class="table-wrap" style="margin:10px 0 20px">
+      <table>
+        <thead><tr><th>Ingredient</th><th>Used</th><th>Est. Cost</th></tr></thead>
+        <tbody>
+          ${purchases.length ? purchases.map(p => `<tr>
+            <td>${esc(p.name)}</td>
+            <td>${p.unitsUsed.toFixed(2)} ${esc(p.unit)}</td>
+            <td class="text-danger">$${(p.unitsUsed*(invItems.find(i=>i.id===p.itemId)?.unitCost||0)).toFixed(2)}</td>
+          </tr>`).join('') : '<tr><td colspan="3" class="text-muted" style="text-align:center;padding:16px">No ingredient usage recorded.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section-divider">🛒 Suggested Purchases for the Next Event</div>
+    <div class="form-hint" style="margin:8px 0">Enough of each ingredient to cover another event just like this one, on top of what's currently in stock.</div>
+    <div class="table-wrap" style="margin:10px 0">
+      <table>
+        <thead><tr><th>Ingredient</th><th>Used This Event</th><th>Current Stock</th><th>Suggested Buy</th><th>Est. Cost</th><th></th></tr></thead>
+        <tbody>
+          ${purchases.filter(p=>p.suggested>0).length ? purchases.filter(p=>p.suggested>0).map(p => `<tr>
+            <td>${esc(p.name)}</td>
+            <td>${p.unitsUsed.toFixed(2)} ${esc(p.unit)}</td>
+            <td>${p.currentStock.toFixed(2)} ${esc(p.unit)}</td>
+            <td class="bold">${p.suggested.toFixed(2)} ${esc(p.unit)}</td>
+            <td class="text-danger">$${p.cost.toFixed(2)}</td>
+            <td><button class="btn btn-ghost btn-sm" onclick="closeModal('recap-detail-modal-backdrop');openStockModal('in','${p.itemId}')">+ Log Buy</button></td>
+          </tr>`).join('') : '<tr><td colspan="6" class="text-muted" style="text-align:center;padding:16px">Current stock already covers another event like this one.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+    ${totalRestockCost>0?`<div class="form-hint" style="margin-top:8px">Estimated total restock cost: <strong class="text-danger">$${totalRestockCost.toFixed(2)}</strong></div>`:''}
+  `;
+
+  openModal('recap-detail-modal-backdrop');
 }
 
 function switchTab(tabName) {
