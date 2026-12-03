@@ -2398,6 +2398,54 @@ function lineIngredientUsage(line, menuItemsArr, invItemsArr) {
   return usage;
 }
 
+// Breaks out every item bundled inside a combo (fries, a drink, etc.) into
+// its own entry for per-product reporting, so a combo's included items show
+// up in the "Items Sold" / per-product breakdown instead of only counting
+// toward the combo meal's own line. Each entry's cost is computed the same
+// way lineIngredientUsage() computes it, so subtracting these costs from the
+// parent combo line's own cost (done in computeDaySummary) leaves the sum of
+// all rows equal to the line's true total cost — nothing is double-counted.
+function comboIncludeBreakdown(line, menuItemsArr, invItemsArr) {
+  const out = []; // { key, name, qty, cost }
+  if (!(line.isCombo && line.comboIncludes)) return out;
+  line.comboIncludes.forEach(c => {
+    const inclMi = menuItemsArr.find(m => m.id === c.menuItemId);
+    if (!inclMi) return;
+    const qtyPerOrder = c.qty || 1;
+    if (c.flavors && c.flavors.length) {
+      // One sub-entry per distinct flavor chosen (e.g. two combo drinks with
+      // different flavors become two separate rows), mirroring how a
+      // standalone flavored item is split by flavor elsewhere in this report.
+      const counts = {};
+      c.flavors.forEach(fn => counts[fn] = (counts[fn]||0) + 1);
+      Object.entries(counts).forEach(([flavorName, flavorCount]) => {
+        const fl = (inclMi.flavors||[]).find(f => (typeof f==='string'?f:f.name)===flavorName);
+        const servingsUsed = (fl && typeof fl === 'object') ? (fl.servingsUsed||1) : 1;
+        const itemId = (fl && typeof fl === 'object') ? fl.itemId : null;
+        const unitCost = itemId ? usageCost([{ itemId, servings: servingsUsed }], invItemsArr) : 0;
+        const qty = flavorCount * line.qty;
+        out.push({
+          key: c.menuItemId + ' · ' + flavorName + ' (combo)',
+          name: (c.name || inclMi.name) + ' — ' + flavorName + ' (via Combo)',
+          qty, cost: unitCost * qty
+        });
+      });
+    } else {
+      let unitCost = 0;
+      (inclMi.ingredients || []).forEach(ing => {
+        if (!ing.itemId || !(ing.servingsUsed > 0)) return;
+        unitCost += usageCost([{ itemId: ing.itemId, servings: ing.servingsUsed * qtyPerOrder }], invItemsArr);
+      });
+      out.push({
+        key: c.menuItemId + ' (combo)',
+        name: (c.name || inclMi.name) + ' (via Combo)',
+        qty: qtyPerOrder * line.qty, cost: unitCost * line.qty
+      });
+    }
+  });
+  return out;
+}
+
 function usageCost(usage, invItemsArr) {
   return usage.reduce((sum,u) => {
     const inv = invItemsArr.find(i=>i.id===u.itemId);
@@ -2443,6 +2491,22 @@ function computeDaySummary(dateKey, orders) {
         if (!ingredientMap[u.itemId]) ingredientMap[u.itemId] = { name: u.name, servings: 0 };
         ingredientMap[u.itemId].servings += u.servings;
       });
+
+      // Items bundled inside a combo (fries, a drink) get their own
+      // product-breakdown row so they're counted as product that left the
+      // truck, not just folded invisibly into the combo meal's line. Their
+      // cost is split out of the combo's own row below so nothing is
+      // double-counted across the table.
+      const bundled = comboIncludeBreakdown(line, menuItems, invItems);
+      const bundledCost = bundled.reduce((s,b) => s+b.cost, 0);
+      const bundledQty = bundled.reduce((s,b) => s+b.qty, 0);
+      bundled.forEach(b => {
+        if (!productMap[b.key]) productMap[b.key] = { name: b.name, qty: 0, revenue: 0, cost: 0, bundled: true };
+        productMap[b.key].qty += b.qty;
+        productMap[b.key].cost += b.cost;
+      });
+      itemsSold += bundledQty;
+
       const pKey = line.menuItemId + (line.flavor?' · '+line.flavor:'') + (line.isCombo?' (combo)':'');
       if (!productMap[pKey]) {
         productMap[pKey] = {
@@ -2452,7 +2516,7 @@ function computeDaySummary(dateKey, orders) {
       }
       productMap[pKey].qty += line.qty || 0;
       productMap[pKey].revenue += lineRevenue;
-      productMap[pKey].cost += cost;
+      productMap[pKey].cost += (cost - bundledCost);
     });
   });
 
@@ -2564,6 +2628,19 @@ function openDayDetail(dateKey) {
         <thead><tr><th>Product</th><th>Qty Sold</th><th>Revenue</th><th>Est. Cost</th><th>Profit</th><th>Margin</th></tr></thead>
         <tbody>
           ${summary.products.length ? summary.products.map(p => {
+            // A combo-bundled row (fries/drink included inside a combo meal)
+            // carries its own cost but no revenue of its own — that revenue
+            // is already counted on the combo meal's row — so profit/margin
+            // for it isn't a meaningful figure on its own.
+            if (p.bundled) {
+              return `<tr>
+                <td>${esc(p.name)}</td><td>${p.qty}</td>
+                <td class="text-muted">— <span style="font-size:11px">(bundled)</span></td>
+                <td class="text-danger">$${p.cost.toFixed(2)}</td>
+                <td class="text-muted">—</td>
+                <td class="text-muted">—</td>
+              </tr>`;
+            }
             const profit = p.revenue - p.cost;
             const m = p.revenue > 0 ? ((profit/p.revenue)*100).toFixed(0)+'%' : '—';
             return `<tr>
