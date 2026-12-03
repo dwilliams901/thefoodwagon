@@ -881,25 +881,51 @@ async function placeOrder(){
   btn.disabled = true;
   btn.textContent = 'Placing order…';
 
+  // Snapshot every cart-related piece of state — and the name/note fields —
+  // synchronously, right now, before any `await` below. Everything that
+  // follows is async (an order-number transaction, then several Firebase
+  // writes), and previously this snapshot wasn't taken until AFTER the first
+  // `await` had already suspended the function. In that window the "Place
+  // Order" button was disabled, but the menu grid was not: a cashier moving
+  // fast could tap items for the NEXT customer while this order was still
+  // in flight, and since those taps land on the same live `cart` objects,
+  // they'd get swept into the order actually being built, silently merging
+  // two customers' orders into one ticket (most noticeable — and the way
+  // this was found — when both customers ordered the same items, since the
+  // merge then just looks like a plausible doubled quantity). Snapshotting
+  // here, then clearing the live cart immediately, closes that window: the
+  // register is free for the next order right away, and nothing typed after
+  // this point can leak into the order now being submitted.
+  const cartSnap = cart, cartModsSnap = cartMods, cartAddonsSnap = cartAddons,
+        cartComboSnap = cartCombo, cartComboFlavorsSnap = cartComboFlavors, cartFlavorsSnap = cartFlavors,
+        paymentSnap = selectedPayment;
+  const note = document.getElementById('order-note').value.trim();
+  const customerName = document.getElementById('order-name').value.trim();
+
+  cart = {}; cartMods = {}; cartAddons = {}; cartCombo = {}; cartComboFlavors = {}; cartFlavors = {}; selectedPayment = null;
+  document.getElementById('order-name').value = '';
+  document.getElementById('order-note').value = '';
+  document.querySelectorAll('.pay-btn').forEach(b=>b.classList.remove('active'));
+  renderMenuGrid(); renderCartPanel(); updateCartBadge();
+  closeCart();
+
   try {
     // Atomic order number
     const result = await db.ref('orderCounter').transaction(n => (n||0)+1);
     const orderNum = result.snapshot.val();
     const now = new Date().toISOString();
-    const note = document.getElementById('order-note').value.trim();
-    const customerName = document.getElementById('order-name').value.trim();
     const TAX_RATE = 0.10;
     let subtotal = 0;
 
     const items = [];
-    Object.entries(cart).forEach(([id,qty]) => {
+    Object.entries(cartSnap).forEach(([id,qty]) => {
       const mi = menuItems.find(m=>m.id===id);
-      const mod = cartMods[id] || null;
-      const addOns = cartAddons[id] || [];
+      const mod = cartModsSnap[id] || null;
+      const addOns = cartAddonsSnap[id] || [];
       const addOnsTotal = addOns.reduce((s,a)=>s+(a.price||0),0);
-      const wantsCombo = !!cartCombo[id];
+      const wantsCombo = !!cartComboSnap[id];
       const unitPrice = effectiveUnitPrice(mi, id);
-      const comboFlavorPicks = cartComboFlavors[id] || [];
+      const comboFlavorPicks = cartComboFlavorsSnap[id] || [];
       const comboIncludes = (wantsCombo && mi?.isCombo && mi.comboItems && mi.comboItems.length)
         ? mi.comboItems.map(c=>{
             const flavors = comboFlavorPicks.filter(f=>f.menuItemId===c.menuItemId).map(f=>f.flavor);
@@ -914,7 +940,7 @@ async function placeOrder(){
         ...(comboIncludes?{isCombo:true, comboIncludes}:{})
       };
 
-      const flavors = cartFlavors[id];
+      const flavors = cartFlavorsSnap[id];
       if (flavors && flavors.length) {
         // One order line per distinct flavor, grouped by count — each
         // flavor can carry its own standalone price.
@@ -939,7 +965,7 @@ async function placeOrder(){
     await db.ref('orders/'+ordId).set({
       id: ordId, orderNumber: orderNum, items, note, name: customerName,
       subtotal, tax, total,
-      paymentMethod: selectedPayment, paid: true,
+      paymentMethod: paymentSnap, paid: true,
       status: 'open', createdAt: now, completedAt: null
     });
 
@@ -961,13 +987,6 @@ async function placeOrder(){
       createdAt: now
     });
 
-    // Reset
-    cart = {}; cartMods = {}; cartAddons = {}; cartCombo = {}; cartComboFlavors = {}; cartFlavors = {}; selectedPayment = null;
-    document.getElementById('order-name').value = '';
-    document.getElementById('order-note').value = '';
-    document.querySelectorAll('.pay-btn').forEach(b=>b.classList.remove('active'));
-    renderMenuGrid(); renderCartPanel(); updateCartBadge();
-    closeCart();
     showToast(`✅ Order #${pad(orderNum)} placed!`, 'success', 4000);
 
   } catch(e){
@@ -975,7 +994,8 @@ async function placeOrder(){
   } finally {
     btn.disabled = false;
     btn.textContent = 'Place Order';
-    // Re-evaluate disabled state
+    // Re-evaluate disabled state against whatever the cashier has since
+    // staged for the next order (the cart was already cleared above).
     setTimeout(() => {
       const entries = Object.entries(cart);
       document.getElementById('place-btn').disabled = !(entries.length && selectedPayment);
