@@ -317,6 +317,12 @@ let pendingComboFlavors = []; // working flavor picks while the customize modal 
 function esc(s){ const d=document.createElement('div'); d.textContent=s||''; return d.innerHTML; }
 function uuid(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,8); }
 function pad(n){ return String(n).padStart(3,'0'); }
+// Local (not UTC) calendar-day key, so a late-evening order isn't logged
+// against the next day in Finances / the Daily Recap report.
+function localDateKey(iso){
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
 
 function showToast(msg, type='info', ms=3200){
   const c=document.getElementById('toast-wrap');
@@ -941,6 +947,20 @@ async function placeOrder(){
     // flavor's linked item, and any combo extras selected on this order
     await deductOrderStock(items, orderNum, now);
 
+    // Log this order's revenue to Finances (pre-tax — tax is collected for
+    // remittance, not truck income) so the Finances tab and Daily Recap stay
+    // in sync automatically; this is now the only place sales income gets
+    // logged, replacing the old manual Daily Recap entry.
+    const finId = uuid();
+    await db.ref('finances/'+finId).set({
+      id: finId, date: localDateKey(now),
+      type: 'income', category: 'Food Sales',
+      description: `Order #${pad(orderNum)}${customerName?' — '+customerName:''}`,
+      amount: subtotal,
+      linkedOrderId: ordId,
+      createdAt: now
+    });
+
     // Reset
     cart = {}; cartMods = {}; cartAddons = {}; cartCombo = {}; cartComboFlavors = {}; cartFlavors = {}; selectedPayment = null;
     document.getElementById('order-name').value = '';
@@ -963,13 +983,13 @@ async function placeOrder(){
   }
 }
 
-// Deducts inventory stock for every ingredient-linked add-on, the specific
-// inventory item linked to a sold flavor, plus the ingredients of any
-// combo-included items when a line ordered the combo, and logs a matching
-// "out" transaction for each — same as the recap tool does.
-// (The base menu item's own ingredients are still only deducted through the
-// manual Daily Recap, since the order station doesn't track every raw
-// ingredient the way it now does for add-ons, flavors, and combo extras.)
+// Deducts inventory stock for every item sold on this order: the item's own
+// recipe, every ingredient-linked add-on, the specific inventory item linked
+// to a sold flavor, plus the ingredients of any combo-included items when a
+// line ordered the combo — and logs a matching "out" transaction for each.
+// This is the single source of truth for what left the truck; the Inventory
+// tool's Daily Recap reads these same orders back out as a report, it no
+// longer deducts anything itself.
 async function deductOrderStock(orderItems, orderNum, now) {
   // Merge servings needed per inventory item across every order line
   const merged = {}; // { itemId: { name, totalServings } }
@@ -980,11 +1000,20 @@ async function deductOrderStock(orderItems, orderNum, now) {
   };
 
   orderItems.forEach(line => {
+    // The item's own recipe (e.g. bun + patty for a burger) — previously
+    // only deducted later via the manual Daily Recap; now deducted live,
+    // same as everything else, so Daily Recap can be a pure read-only
+    // report of what actually sold instead of a second manual data entry.
+    const mi = menuItems.find(m => m.id === line.menuItemId);
+    if (mi) {
+      (mi.ingredients || []).forEach(ing => {
+        addServings(ing.itemId, ing.itemName, (ing.servingsUsed||0) * line.qty);
+      });
+    }
     (line.addOns || []).forEach(a => {
       addServings(a.itemId, a.name, (a.servingsUsed||0) * line.qty);
     });
     if (line.flavor) {
-      const mi = menuItems.find(m => m.id === line.menuItemId);
       const fl = (mi?.flavors || []).find(f => (typeof f === 'string' ? f : f.name) === line.flavor);
       if (fl && typeof fl === 'object' && fl.itemId) {
         addServings(fl.itemId, fl.name, (fl.servingsUsed||1) * line.qty);
@@ -1034,8 +1063,8 @@ async function deductOrderStock(orderItems, orderNum, now) {
       qty: unitsDeducted, servings: totalServings,
       unitCost: inv.unitCost || 0,
       totalCost: unitsDeducted * (inv.unitCost || 0),
-      note: `Order #${pad(orderNum)} — add-on/combo: ${name}`,
-      source: 'order-addon-combo',
+      note: `Order #${pad(orderNum)} — ${name}`,
+      source: 'order-sale',
       createdAt: now
     });
   }));
